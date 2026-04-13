@@ -400,7 +400,9 @@ func (c *Conn) connectPublish() (err error) {
 	}
 
 	transid++
-	if err = c.writeCommand(4, c.avmsgsid, "publish", transid, nil, publishpath, connectpath); err != nil {
+	// RTMP spec: publish(streamName, publishType) where publishType must be "live", "record", or "append".
+	// Passing the app name here works on lax servers but is rejected by strict ingests (e.g. YouTube).
+	if err = c.writeCommand(4, c.avmsgsid, "publish", transid, nil, publishpath, "live"); err != nil {
 		return
 	}
 
