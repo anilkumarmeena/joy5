@@ -2,6 +2,7 @@ package flvio
 
 import (
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/nareix/joy5/utils/bits/pio"
@@ -37,6 +38,11 @@ func parseAMF3Val(depth int, b []byte, n *int) (val interface{}, err error) {
 	const debug = false
 	var marker uint8
 
+	if depth > MaxAMFDepth {
+		err = amfParseErr("toodeep", b, *n, nil)
+		return
+	}
+
 	if marker, err = pio.ReadU8(b, n); err != nil {
 		err = amfParseErr("marker", b, *n, err)
 		return
@@ -49,18 +55,11 @@ func parseAMF3Val(depth int, b []byte, n *int) (val interface{}, err error) {
 	case amf3undefinedmarker, amf3nullmarker:
 		val = nil
 
+	// The boolean markers are the whole value: no byte follows.
 	case amf3falsemarker:
-		if _, err = pio.ReadU8(b, n); err != nil {
-			err = amfParseErr("boolean:false", b, *n, err)
-			return
-		}
 		val = false
 
 	case amf3truemarker:
-		if _, err = pio.ReadU8(b, n); err != nil {
-			err = amfParseErr("boolean:true", b, *n, err)
-			return
-		}
 		val = true
 
 	case amf3integermarker:
@@ -88,7 +87,7 @@ func parseAMF3Val(depth int, b []byte, n *int) (val interface{}, err error) {
 	case amf3xmldocmarker:
 		val, err = readString(b, n)
 		if err != nil {
-			amfParseErr("xmldoc", b, *n, err)
+			err = amfParseErr("xmldoc", b, *n, err)
 			return
 		}
 
@@ -100,14 +99,14 @@ func parseAMF3Val(depth int, b []byte, n *int) (val interface{}, err error) {
 		}
 
 	case amf3arraymarker:
-		val, err = readArray(depth, b, n)
+		val, err = readArray(depth+1, b, n)
 		if err != nil {
 			err = amfParseErr("array", b, *n, err)
 			return
 		}
 
 	case amf3objectmarker:
-		val, err = readObject(depth, b, n)
+		val, err = readObject(depth+1, b, n)
 		if err != nil {
 			err = amfParseErr("object", b, *n, err)
 			return
@@ -196,6 +195,10 @@ func readDate(b []byte, n *int) (val time.Time, err error) {
 	return
 }
 
+// readArray reads an AMF3 array: its associative part (key-value pairs up to
+// an empty key), then its dense part (the count given in its header). Both
+// go into one AMFMap, the dense elements after the associative ones under
+// their indexes "0", "1", ..., as an AMF0 ECMA array carries them.
 func readArray(depth int, b []byte, n *int) (val AMFMap, err error) {
 	l, err := readU29(b, n)
 	if err != nil {
@@ -210,7 +213,7 @@ func readArray(depth int, b []byte, n *int) (val AMFMap, err error) {
 
 	l = l >> 1
 	var k string
-	val = AMFMap{}
+	var m amfMapBuilder
 	for {
 		k, err = readString(b, n)
 		if err != nil {
@@ -225,11 +228,23 @@ func readArray(depth int, b []byte, n *int) (val AMFMap, err error) {
 			err = amfParseErr("array.val", b, *n, err)
 			return
 		}
-		val = val.Set(k, v)
+		m.set(k, v)
 	}
-	if l == 0 {
+	// Every dense element takes at least one byte; refuse a count beyond
+	// the bytes left before parsing any.
+	if l > len(b)-*n {
+		err = amfParseErr("array.count.toobig", b, *n, nil)
 		return
 	}
+	for i := 0; i < l; i++ {
+		var v interface{}
+		if v, err = parseAMF3Val(depth, b, n); err != nil {
+			err = amfParseErr("array.dense.val", b, *n, err)
+			return
+		}
+		m.set(strconv.Itoa(i), v)
+	}
+	val = m.result()
 	return
 }
 
@@ -263,13 +278,34 @@ func readObject(depth int, b []byte, n *int) (val AMFMap, err error) {
 		return
 	}
 
-	val = AMFMap{}
-
-	var k string
+	// Sealed members (names, then values) come first; a dynamic object
+	// then has key-value pairs up to an empty key.
+	var m amfMapBuilder
+	// Each sealed member name takes at least one byte; refuse a count
+	// beyond the bytes left before allocating for it.
+	if l > len(b)-*n {
+		err = amfParseErr("object.count.toobig", b, *n, nil)
+		return
+	}
+	keys := make([]string, l)
+	for i := 0; i < l; i++ {
+		if keys[i], err = readString(b, n); err != nil {
+			err = amfParseErr("object.sealed.name", b, *n, err)
+			return
+		}
+	}
+	for i := 0; i < l; i++ {
+		var v interface{}
+		if v, err = parseAMF3Val(depth, b, n); err != nil {
+			err = amfParseErr("object.sealed.val", b, *n, err)
+			return
+		}
+		m.set(keys[i], v)
+	}
 	if isDynamic {
 		for {
-			k, err = readString(b, n)
-			if err != nil {
+			var k string
+			if k, err = readString(b, n); err != nil {
 				err = amfParseErr("object.string", b, *n, err)
 				return
 			}
@@ -278,27 +314,13 @@ func readObject(depth int, b []byte, n *int) (val AMFMap, err error) {
 			}
 			var v interface{}
 			if v, err = parseAMF3Val(depth, b, n); err != nil {
-				err = amfParseErr("array.val", b, *n, err)
+				err = amfParseErr("object.val", b, *n, err)
 				return
 			}
-			val = val.Set(k, v)
-		}
-	} else {
-		keys := make([]string, l)
-		for i := 0; i < l; i++ {
-			keys[i], err = readString(b, n)
-			if err != nil {
-				return
-			}
-		}
-		for i := 0; i < l; i++ {
-			var v interface{}
-			if v, err = parseAMF3Val(depth, b, n); err != nil {
-				return
-			}
-			val = val.Set(keys[i], v)
+			m.set(k, v)
 		}
 	}
+	val = m.result()
 	return
 }
 
