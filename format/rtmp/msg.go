@@ -85,42 +85,41 @@ type command struct {
 	arr, params []interface{}
 }
 
-// msgStartAlloc is the most a new message's buffer is given before its data
-// arrives, and the most it grows by per read; it then grows as data is read,
-// never past the declared length.
+// A message's data is read in steps that grow with what has arrived: the
+// first step is msgMinRead bytes, each next one as large as the data read
+// so far, up to msgMaxRead (see readChunkData). A message has no buffer
+// until its data starts, and its buffer then holds at most twice the data
+// read so far plus msgMinRead, never more than its declared length (itself
+// capped by msgSizeLimit).
 //
-// So a message holds at most min(msgStartAlloc, declared length) before any
-// data, then at most twice the data read so far (and never more than its
-// declared length, itself capped by msgSizeLimit). Per connection, at most
-// maxChunkStreams messages are partly read at once: before auth that is 16
-// x 16 KB committed on headers alone (about 200 bytes of input), and at
-// worst 16 x the 64 KB pre-auth limit once that much data has been sent.
-const msgStartAlloc = 16 * 1024
+// Per connection, at most maxChunkStreams messages are partly read at once.
+// A header commits at most msgMinRead, for the first read of its data, and
+// the peer must send that data before the next header is read. So 16 chunk
+// streams that each start a message commit at most 16 x msgMinRead, and
+// the worst case is 16 x the 64 KB pre-auth limit once that much data has
+// actually been sent.
+const (
+	msgMinRead = 128 // the RTMP default chunk size
+	msgMaxRead = 16 * 1024
+)
 
 // startMsg begins reassembling a message on chunk stream cs, whose header
 // (length, type, timestamp) has just been read. The declared length is
 // checked against the connection's limits, but memory is only committed as
-// the data arrives (see appendSpace).
+// the data arrives (see readChunkData).
 func (c *Conn) startMsg(cs *message) (err error) {
 	if limit := c.msgSizeLimit(); int64(cs.msgdatalen) > int64(limit) {
 		err = fmt.Errorf("MsgDataTooBig(%d>%d)", cs.msgdatalen, limit)
 		return
 	}
 	cs.msgdataleft = cs.msgdatalen
-	n := int(cs.msgdatalen)
-	if n > msgStartAlloc {
-		n = msgStartAlloc
-	}
-	cs.msgdata = make([]byte, 0, n)
+	cs.msgdata = nil
 	c.unwrapReadTime(cs)
 	return
 }
 
 // appendSpace extends m.msgdata by n bytes and returns them to be filled.
-// Capacity doubles as needed, capped at the declared message length. The
-// caller asks for at most msgStartAlloc bytes at a time (see readChunkData),
-// so beyond the start allocation the buffer stays within twice what the
-// peer has sent.
+// Capacity doubles as needed, capped at the declared message length.
 func (m *message) appendSpace(n int) []byte {
 	off := len(m.msgdata)
 	need := off + n
@@ -624,14 +623,22 @@ func (c *Conn) readChunk() (msg *message, err error) {
 }
 
 // readChunkData appends a chunk's size data bytes to cs.msgdata. A peer
-// may set a chunk size up to 2^31-1, so a chunk can be the whole message:
-// it is read msgStartAlloc bytes at a time, and the buffer only grows as
-// the data arrives rather than to the chunk size up front.
+// may set a chunk size up to 2^31-1, so a chunk can be the whole message.
+// Each read is at most as large as the data already read (at least
+// msgMinRead, at most msgMaxRead), so the buffer grows with the data that
+// arrives, not to the chunk size or the declared length up front.
 func (c *Conn) readChunkData(cs *message, size int) (err error) {
 	for size > 0 {
+		step := len(cs.msgdata)
+		if step < msgMinRead {
+			step = msgMinRead
+		}
+		if step > msgMaxRead {
+			step = msgMaxRead
+		}
 		k := size
-		if k > msgStartAlloc {
-			k = msgStartAlloc
+		if k > step {
+			k = step
 		}
 		if _, err = c.wrapRW.Read(cs.appendSpace(k)); err != nil {
 			return

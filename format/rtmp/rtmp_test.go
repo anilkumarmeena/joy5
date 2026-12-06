@@ -222,9 +222,20 @@ func TestMessageMemoryGrowsWithData(t *testing.T) {
 		t.Fatalf("readChunk = %v, %v", msg, err)
 	}
 	cs := c.readcsmap[6]
-	if got := cap(cs.msgdata); got > msgStartAlloc {
+	if got := cap(cs.msgdata); got > chunk {
 		t.Fatalf("after one %d-byte chunk of a %d-byte message, buffer cap = %d, want <= %d",
-			chunk, declared, got, msgStartAlloc)
+			chunk, declared, got, chunk)
+	}
+
+	// A header alone commits at most msgMinRead: the first read step.
+	b.Reset()
+	b.type0(6, 0, DefaultMaxMessageSize, msgtypeidVideoMsg, 1)
+	c = memConn(b.Bytes(), true, StageDataStart)
+	if _, err := c.readChunk(); err != io.EOF && err != io.ErrUnexpectedEOF {
+		t.Fatalf("header only: readChunk err = %v", err)
+	}
+	if got := cap(c.readcsmap[6].msgdata); got > msgMinRead {
+		t.Fatalf("header only: buffer cap = %d, want <= %d", got, msgMinRead)
 	}
 
 	// Many declared-but-empty messages, one per chunk stream: the total
@@ -248,7 +259,7 @@ func TestMessageMemoryGrowsWithData(t *testing.T) {
 	for _, cs := range c.readcsmap {
 		total += cap(cs.msgdata)
 	}
-	if limit := DefaultMaxChunkStreams * msgStartAlloc; total > limit {
+	if limit := DefaultMaxChunkStreams * msgMinRead; total > limit {
 		t.Fatalf("total buffered = %d, want <= %d", total, limit)
 	}
 
@@ -295,8 +306,8 @@ func TestLargeChunkMemoryGrowsWithData(t *testing.T) {
 		maxCap  int
 		wantMsg bool
 	}{
-		{1, msgStartAlloc, false},
-		{msgStartAlloc + 100, 2 * msgStartAlloc, false},
+		{1, msgMinRead, false},
+		{msgMaxRead + 100, 2 * msgMaxRead, false},
 		{declared, declared, true},
 	} {
 		var b chunks

@@ -27,6 +27,8 @@ type Server struct {
 
 	// HandshakeTimeout bounds the handshake and the commands up to the
 	// peer's publish or play, from accept. 0 means DefaultHandshakeTimeout.
+	// It starts before OnNewConn and LogEvent run, so time spent in them
+	// counts against it.
 	HandshakeTimeout time.Duration
 
 	LogEvent func(c *Conn, nc net.Conn, e int)
