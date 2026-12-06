@@ -22,7 +22,13 @@ type message struct {
 	msgdata     []byte
 	sendack     uint32
 
-	malloc func(int) ([]byte, error)
+	// time64 is timenow unwrapped into a monotonic 64-bit millisecond
+	// time (timenow is its low 32 bits); hastime64 says it is set, and
+	// time64media whether it was set by a media message (see
+	// unwrapReadTime).
+	time64      int64
+	hastime64   bool
+	time64media bool
 
 	aggreadp   []byte
 	aggfirsttm uint32
@@ -57,19 +63,17 @@ func (c *Conn) nextAggPart(m *message) (got bool, am *message, err error) {
 	m.aggreadp = m.aggreadp[datalen+4:]
 	m.aggidx++
 
+	timenow := m.timenow + tag.Time - m.aggfirsttm
 	am = &message{
-		timenow:    m.timenow + tag.Time - m.aggfirsttm,
+		timenow:    timenow,
+		time64:     unwrapTs(m.time64, timenow),
+		hastime64:  true,
 		msgsid:     tag.StreamId,
 		msgtypeid:  tag.Type,
 		msgdatalen: uint32(len(tag.Data)),
-		malloc:     m.malloc,
+		msgdata:    append([]byte(nil), tag.Data...),
 	}
 	got = true
-
-	if err = am.Start(); err != nil {
-		return
-	}
-	copy(am.msgdata, tag.Data)
 
 	return
 }
@@ -81,26 +85,120 @@ type command struct {
 	arr, params []interface{}
 }
 
-func (m *message) Start() (err error) {
-	m.msgdataleft = m.msgdatalen
-	var b []byte
+// A message's data is read in steps that grow with what has arrived: the
+// first step is msgMinRead bytes, each next one as large as the data read
+// so far, up to msgMaxRead (see readChunkData). A message has no buffer
+// until its data starts, and its buffer then holds at most twice the data
+// read so far plus msgMinRead, never more than its declared length (itself
+// capped by msgSizeLimit).
+//
+// Per connection, at most maxChunkStreams messages are partly read at once.
+// A header commits at most msgMinRead, for the first read of its data, and
+// the peer must send that data before the next header is read. So 16 chunk
+// streams that each start a message commit at most 16 x msgMinRead, and
+// the worst case is 16 x the 64 KB pre-auth limit once that much data has
+// actually been sent.
+const (
+	msgMinRead = 128 // the RTMP default chunk size
+	msgMaxRead = 16 * 1024
+)
 
-	malloc := m.malloc
-	if malloc == nil {
-		malloc = func(n int) ([]byte, error) { return make([]byte, n), nil }
-	}
-
-	if m.msgdatalen > 4*1024*1024 {
-		err = fmt.Errorf("MsgDataTooBig(%d)", m.msgdatalen)
+// startMsg begins reassembling a message on chunk stream cs, whose header
+// (length, type, timestamp) has just been read. The declared length is
+// checked against the connection's limits, but memory is only committed as
+// the data arrives (see readChunkData).
+func (c *Conn) startMsg(cs *message) (err error) {
+	if limit := c.msgSizeLimit(); int64(cs.msgdatalen) > int64(limit) {
+		err = fmt.Errorf("MsgDataTooBig(%d>%d)", cs.msgdatalen, limit)
 		return
 	}
-
-	if b, err = malloc(int(m.msgdatalen)); err != nil {
-		return
-	}
-
-	m.msgdata = b
+	cs.msgdataleft = cs.msgdatalen
+	cs.msgdata = nil
+	c.unwrapReadTime(cs)
 	return
+}
+
+// appendSpace extends m.msgdata by n bytes and returns them to be filled.
+// Capacity doubles as needed, capped at the declared message length.
+func (m *message) appendSpace(n int) []byte {
+	off := len(m.msgdata)
+	need := off + n
+	if need > cap(m.msgdata) {
+		newcap := 2 * cap(m.msgdata)
+		if newcap < need {
+			newcap = need
+		}
+		if newcap > int(m.msgdatalen) {
+			newcap = int(m.msgdatalen)
+		}
+		nb := make([]byte, off, newcap)
+		copy(nb, m.msgdata)
+		m.msgdata = nb
+	}
+	m.msgdata = m.msgdata[:need]
+	return m.msgdata[off:need]
+}
+
+// maxTsBelowZero is how far below zero unwrapTs lets a time go. Encoders
+// often start slightly negative (a first DTS of -66 ms, audio priming) or
+// jitter just below 0; such steps back are kept as small negative times.
+// A candidate further below zero is not jitter but a clock that starts
+// late in the 32-bit range, and the raw timestamp is used instead.
+const maxTsBelowZero = 10 * 60 * 1000 // 10 minutes in ms
+
+// unwrapTs returns the 64-bit time closest to ref whose low 32 bits are ts.
+// RTMP timestamps are 32-bit milliseconds and wrap after about 49.7 days;
+// the closest candidate turns a wrap into a forward step and keeps small
+// backwards jitter as a small step back, also across zero (the result may
+// then be negative, down to -maxTsBelowZero). A candidate further below
+// zero is taken as ts itself, so before the first wrap the only other
+// difference from the raw timestamp is that a step back of more than 2^31
+// ms (about 24.8 days) is read as a wrap.
+func unwrapTs(ref int64, ts uint32) int64 {
+	t := ref + int64(int32(ts-uint32(ref)))
+	if t < -maxTsBelowZero {
+		t = int64(ts)
+	}
+	return t
+}
+
+// isMediaMsg reports whether messages of type typeid carry stream time:
+// audio, video, data (metadata) and aggregates.
+func isMediaMsg(typeid uint8) bool {
+	switch typeid {
+	case msgtypeidAudioMsg, msgtypeidVideoMsg, msgtypeidDataMsgAMF0, msgtypeidDataMsgAMF3, msgtypeidAggregate:
+		return true
+	}
+	return false
+}
+
+// unwrapReadTime sets cs.time64 from cs.timenow, unwrapped against a
+// reference time:
+//
+//   - the chunk stream's previous time, if its previous message was of the
+//     same kind (media, or not);
+//   - otherwise, for a media message, the latest media time read on the
+//     connection, so a chunk stream that starts carrying media after a wrap
+//     starts in the right epoch;
+//   - otherwise 0. Commands and control messages usually carry timestamp 0
+//     whatever the stream time, so they never take the connection's time
+//     as their reference, and never move it.
+func (c *Conn) unwrapReadTime(cs *message) {
+	media := isMediaMsg(cs.msgtypeid)
+	var ref int64
+	switch {
+	case cs.hastime64 && cs.time64media == media:
+		ref = cs.time64
+	case media && c.hasreadtime64:
+		ref = c.readtime64
+	}
+	cs.time64 = unwrapTs(ref, cs.timenow)
+	cs.hastime64 = true
+	cs.time64media = media
+	if media && (!c.hasreadtime64 || cs.time64 > c.readtime64) {
+		c.readtime64 = cs.time64
+		c.hasreadtime64 = true
+	}
 }
 
 const (
@@ -319,13 +417,13 @@ func (c *Conn) readChunk() (msg *message, err error) {
 	newcs := false
 	cs := c.readcsmap[csid]
 	if cs == nil {
+		if limit := c.maxChunkStreams(); len(c.readcsmap) >= limit {
+			err = fmt.Errorf("TooManyCsid(%d)", limit)
+			return
+		}
 		cs = &message{}
 		c.readcsmap[csid] = cs
 		newcs = true
-	}
-	if len(c.readcsmap) > 16 {
-		err = fmt.Errorf("TooManyCsid")
-		return
 	}
 
 	var timestamp uint32
@@ -367,7 +465,7 @@ func (c *Conn) readChunk() (msg *message, err error) {
 			cs.hastimeext = false
 		}
 		cs.timenow = timestamp
-		if err = cs.Start(); err != nil {
+		if err = c.startMsg(cs); err != nil {
 			return
 		}
 
@@ -409,7 +507,7 @@ func (c *Conn) readChunk() (msg *message, err error) {
 		}
 		cs.timedelta = timestamp
 		cs.timenow += timestamp
-		if err = cs.Start(); err != nil {
+		if err = c.startMsg(cs); err != nil {
 			return
 		}
 
@@ -447,7 +545,7 @@ func (c *Conn) readChunk() (msg *message, err error) {
 		}
 		cs.timedelta = timestamp
 		cs.timenow += timestamp
-		if err = cs.Start(); err != nil {
+		if err = c.startMsg(cs); err != nil {
 			return
 		}
 
@@ -478,7 +576,7 @@ func (c *Conn) readChunk() (msg *message, err error) {
 				}
 				cs.timenow += timestamp
 			}
-			if err = cs.Start(); err != nil {
+			if err = c.startMsg(cs); err != nil {
 				return
 			}
 		} else {
@@ -504,9 +602,7 @@ func (c *Conn) readChunk() (msg *message, err error) {
 	if size > c.ReadMaxChunkSize {
 		size = c.ReadMaxChunkSize
 	}
-	off := cs.msgdatalen - cs.msgdataleft
-	buf := cs.msgdata[off : int(off)+size]
-	if _, err = c.wrapRW.Read(buf); err != nil {
+	if err = c.readChunkData(cs, size); err != nil {
 		return
 	}
 	cs.msgdataleft -= uint32(size)
@@ -521,6 +617,34 @@ func (c *Conn) readChunk() (msg *message, err error) {
 
 	newmsg := *cs
 	msg = &newmsg
+	// The buffer now belongs to msg; the next message gets its own.
+	cs.msgdata = nil
+	return
+}
+
+// readChunkData appends a chunk's size data bytes to cs.msgdata. A peer
+// may set a chunk size up to 2^31-1, so a chunk can be the whole message.
+// Each read is at most as large as the data already read (at least
+// msgMinRead, at most msgMaxRead), so the buffer grows with the data that
+// arrives, not to the chunk size or the declared length up front.
+func (c *Conn) readChunkData(cs *message, size int) (err error) {
+	for size > 0 {
+		step := len(cs.msgdata)
+		if step < msgMinRead {
+			step = msgMinRead
+		}
+		if step > msgMaxRead {
+			step = msgMaxRead
+		}
+		k := size
+		if k > step {
+			k = step
+		}
+		if _, err = c.wrapRW.Read(cs.appendSpace(k)); err != nil {
+			return
+		}
+		size -= k
+	}
 	return
 }
 
@@ -550,7 +674,17 @@ func (c *Conn) readCommand() (cmd *command, err error) {
 }
 
 func (c *Conn) ReadTag() (tag flvio.Tag, err error) {
-	if tag, err = c.rtmpReadTag(); err != nil {
+	tag, _, err = c.ReadTagTs()
+	return
+}
+
+// ReadTagTs is ReadTag that also returns the tag's timestamp in milliseconds
+// unwrapped into 64 bits: it keeps increasing when the 32-bit RTMP
+// timestamp wraps (after about 49.7 days). It may be slightly negative
+// when the peer steps back just below 0 (see unwrapTs). tag.Time holds its
+// low 32 bits, the value on the wire.
+func (c *Conn) ReadTagTs() (tag flvio.Tag, ts int64, err error) {
+	if tag, ts, err = c.rtmpReadTag(); err != nil {
 		return
 	}
 
@@ -560,7 +694,7 @@ func (c *Conn) ReadTag() (tag flvio.Tag, err error) {
 	return
 }
 
-func (c *Conn) rtmpReadTag() (tag flvio.Tag, err error) {
+func (c *Conn) rtmpReadTag() (tag flvio.Tag, ts int64, err error) {
 	for {
 		var msg *message
 		if msg, err = c.readMsgHandleEvent(); err != nil {
@@ -572,6 +706,7 @@ func (c *Conn) rtmpReadTag() (tag flvio.Tag, err error) {
 		}
 		if _tag != nil {
 			tag = *_tag
+			ts = msg.time64
 			return
 		}
 	}
@@ -870,7 +1005,7 @@ func (c *Conn) handleEvent(msg *message) (handled bool, err error) {
 		if v, err = pio.ReadU32BE(msg.msgdata, &n); err != nil {
 			return
 		}
-		if int(v) < 0 {
+		if v == 0 || v > 0x7fffffff {
 			err = fmt.Errorf("SetChunkSizeInvalid(%x)", v)
 			return
 		}

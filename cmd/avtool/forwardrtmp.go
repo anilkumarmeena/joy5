@@ -78,5 +78,4 @@ func doForwardRtmp(listenAddr string) (err error) {
 		}
 		go s.HandleNetConn(nc)
 	}
-	return
 }

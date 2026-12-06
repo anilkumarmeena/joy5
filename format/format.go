@@ -228,7 +228,6 @@ func (o *URLOpener) Open(url_ string) (r *Reader, err error) {
 			}
 			return
 		}
-		return
 
 	case "http", "https":
 		ext := path.Ext(u.Path)

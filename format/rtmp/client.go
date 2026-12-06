@@ -17,7 +17,11 @@ func (t *Client) FromNetConn(nc net.Conn, u *url.URL, flags int) (c *Conn, err e
 	c_ := NewConn(rw)
 	c_.URL = u
 
-	nc.SetDeadline(time.Now().Add(time.Second * 15))
+	timeout := t.HandshakeTimeout
+	if timeout <= 0 {
+		timeout = DefaultClientHandshakeTimeout
+	}
+	nc.SetDeadline(time.Now().Add(timeout))
 	if err = c_.Prepare(StageGotPublishOrPlayCommand, flags); err != nil {
 		if fn := t.LogEvent; fn != nil {
 			fn(c_, nc, EventHandshakeFailed)
@@ -45,7 +49,14 @@ func UrlGetHost(u *url.URL) string {
 	return host
 }
 
+// DefaultClientHandshakeTimeout is the client's HandshakeTimeout when unset.
+const DefaultClientHandshakeTimeout = 15 * time.Second
+
 type Client struct {
+	// HandshakeTimeout bounds the handshake and the connect and publish or
+	// play commands. 0 means DefaultClientHandshakeTimeout.
+	HandshakeTimeout time.Duration
+
 	LogEvent       func(c *Conn, nc net.Conn, e int)
 	ReplaceRawConn func(nc net.Conn) net.Conn
 	NewDialFunc    func() func(ctx context.Context, network, address string) (net.Conn, error)
@@ -61,7 +72,8 @@ func (t *Client) doDial(host string) (nc net.Conn, err error) {
 	if fn := t.NewDialFunc; fn != nil {
 		dial = fn()
 	}
-	ctx, _ := context.WithTimeout(context.Background(), time.Second*15)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second*15)
+	defer cancel()
 	if nc, err = dial(ctx, "tcp", host); err != nil {
 		return
 	}

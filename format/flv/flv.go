@@ -229,9 +229,21 @@ func (r *Demuxer) ReadTag() (tag flvio.Tag, err error) {
 }
 
 func ReadPacket(readTag func() (flvio.Tag, error)) (pkt av.Packet, err error) {
+	return ReadPacketTs(func() (tag flvio.Tag, ts int64, err error) {
+		tag, err = readTag()
+		ts = int64(tag.Time)
+		return
+	})
+}
+
+// ReadPacketTs is ReadPacket for a reader that gives each tag's timestamp
+// in milliseconds as an int64 (for example unwrapped past the 32-bit wrap);
+// packet times come from it rather than from tag.Time.
+func ReadPacketTs(readTag func() (tag flvio.Tag, ts int64, err error)) (pkt av.Packet, err error) {
 	for {
 		var tag flvio.Tag
-		if tag, err = readTag(); err != nil {
+		var ts int64
+		if tag, ts, err = readTag(); err != nil {
 			return
 		}
 
@@ -242,7 +254,7 @@ func ReadPacket(readTag func() (flvio.Tag, error)) (pkt av.Packet, err error) {
 				pkt = av.Packet{
 					Type: av.Metadata,
 					Data: data,
-					Time: flvio.TsToTime(int64(tag.Time)),
+					Time: flvio.TsToTime(ts),
 				}
 				return
 			}
@@ -261,7 +273,7 @@ func ReadPacket(readTag func() (flvio.Tag, error)) (pkt av.Packet, err error) {
 					pkt = av.Packet{
 						Type:       av.H264,
 						Data:       tag.Data,
-						Time:       flvio.TsToTime(int64(tag.Time)),
+						Time:       flvio.TsToTime(ts),
 						CTime:      flvio.TsToTime(int64(tag.CTime)),
 						IsKeyFrame: tag.FrameType == flvio.FRAME_KEY,
 					}
@@ -283,7 +295,7 @@ func ReadPacket(readTag func() (flvio.Tag, error)) (pkt av.Packet, err error) {
 					pkt = av.Packet{
 						Type: av.AAC,
 						Data: tag.Data,
-						Time: flvio.TsToTime(int64(tag.Time)),
+						Time: flvio.TsToTime(ts),
 					}
 					return
 				}

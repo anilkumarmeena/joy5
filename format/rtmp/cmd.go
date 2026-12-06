@@ -493,11 +493,18 @@ func (c *Conn) connectPlay() (err error) {
 	return
 }
 
+// ReadPacket reads the next audio, video or metadata packet. pkt.Time is
+// the stream time unwrapped past the 32-bit RTMP timestamp (see ReadTagTs):
+// it may exceed 2^32 ms after about 49.7 days, and may be slightly
+// negative (down to -10 minutes) when the peer starts just below zero.
+// uint32(flvio.TimeToTs(pkt.Time)) gives back the timestamp on the wire.
+// A timestamp reset after more than 2^31 ms (about 24.8 days) of stream
+// time is read as a forward wrap.
 func (c *Conn) ReadPacket() (pkt av.Packet, err error) {
 	if err = c.Prepare(StageCommandDone, PrepareReading); err != nil {
 		return
 	}
-	return flv.ReadPacket(c.ReadTag)
+	return flv.ReadPacketTs(c.ReadTagTs)
 }
 
 func (c *Conn) WritePacket(pkt av.Packet) (err error) {

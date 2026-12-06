@@ -109,6 +109,51 @@ func (a AMFMap) Set(k string, v interface{}) AMFMap {
 	return a
 }
 
+// amfMapBuilder builds an AMFMap key by key as AMFMap.Set does: a new key is
+// appended, a repeated key replaces its value in place. Set scans the map,
+// so parsing an object of n keys with it cost O(n^2) (seconds of CPU for a
+// 1 MB object of short keys); the builder indexes the keys once there are
+// more than a few, so each key costs O(1).
+type amfMapBuilder struct {
+	m   AMFMap
+	idx map[string]int
+}
+
+// amfMapScanKeys is how many keys the builder scans linearly before it
+// indexes them: small objects, the usual case, need no map.
+const amfMapScanKeys = 8
+
+func (b *amfMapBuilder) set(k string, v interface{}) {
+	if b.idx == nil {
+		if kv := b.m.Get(k); kv != nil {
+			kv.V = v
+			return
+		}
+		b.m = append(b.m, AMFKv{k, v})
+		if len(b.m) > amfMapScanKeys {
+			b.idx = make(map[string]int, 2*len(b.m))
+			for i, kv := range b.m {
+				b.idx[kv.K] = i
+			}
+		}
+		return
+	}
+	if i, ok := b.idx[k]; ok {
+		b.m[i].V = v
+		return
+	}
+	b.idx[k] = len(b.m)
+	b.m = append(b.m, AMFKv{k, v})
+}
+
+// result is the map built; an empty one is AMFMap{}, never nil.
+func (b *amfMapBuilder) result() AMFMap {
+	if b.m == nil {
+		return AMFMap{}
+	}
+	return b.m
+}
+
 func (a AMFMap) MarshalJSON() ([]byte, error) {
 	var buf bytes.Buffer
 
@@ -359,8 +404,18 @@ func ParseAMFVals(b []byte, isamf3 bool) (arr []interface{}, err error) {
 	return
 }
 
+// MaxAMFDepth is how deeply AMF0 and AMF3 values (objects, ECMA arrays,
+// strict arrays) may nest. Real commands and metadata nest a few levels;
+// the limit keeps a crafted payload from recursing without bound.
+const MaxAMFDepth = 32
+
 func parseAMF0Val(depth int, b []byte, n *int) (val interface{}, err error) {
 	const debug = false
+
+	if depth > MaxAMFDepth {
+		err = amfParseErr("toodeep", b, *n, nil)
+		return
+	}
 
 	var marker uint8
 	if marker, err = pio.ReadU8(b, n); err != nil {
@@ -398,7 +453,7 @@ func parseAMF0Val(depth int, b []byte, n *int) (val interface{}, err error) {
 		}
 
 	case objectmarker:
-		obj := AMFMap{}
+		var obj amfMapBuilder
 		for {
 			var length uint16
 			if length, err = pio.ReadU16BE(b, n); err != nil {
@@ -425,13 +480,13 @@ func parseAMF0Val(depth int, b []byte, n *int) (val interface{}, err error) {
 				return
 			}
 
-			obj = obj.Set(okey, oval)
+			obj.set(okey, oval)
 		}
 		if _, err = pio.ReadU8(b, n); err != nil {
 			err = amfParseErr("object.end", b, *n, err)
 			return
 		}
-		val = obj
+		val = obj.result()
 
 	case nullmarker:
 	case undefinedmarker:
@@ -442,7 +497,7 @@ func parseAMF0Val(depth int, b []byte, n *int) (val interface{}, err error) {
 			return
 		}
 
-		obj := AMFMap{}
+		var obj amfMapBuilder
 		for {
 			var length uint16
 			if length, err = pio.ReadU16BE(b, n); err != nil {
@@ -465,13 +520,13 @@ func parseAMF0Val(depth int, b []byte, n *int) (val interface{}, err error) {
 				return
 			}
 
-			obj = obj.Set(okey, oval)
+			obj.set(okey, oval)
 		}
 		if _, err = pio.ReadU8(b, n); err != nil {
 			err = amfParseErr("array.end", b, *n, err)
 			return
 		}
-		val = obj
+		val = obj.result()
 
 	case objectendmarker:
 		if _, err = pio.ReadU24BE(b, n); err != nil {
@@ -485,16 +540,21 @@ func parseAMF0Val(depth int, b []byte, n *int) (val interface{}, err error) {
 			err = amfParseErr("strictarray.count", b, *n, err)
 			return
 		}
-		if count > uint32(len(b)) {
+		// Every element takes at least one byte, so a count beyond the
+		// bytes left is invalid. Elements are appended as they are parsed:
+		// memory follows the data actually present, not the count.
+		if int64(count) > int64(len(b)-*n) {
 			err = amfParseErr("strictarray.count.toobig", b, *n, err)
 			return
 		}
-		obj := make(AMFArray, count)
+		obj := AMFArray{}
 		for i := 0; i < int(count); i++ {
-			if obj[i], err = parseAMF0Val(depth+1, b, n); err != nil {
+			var v interface{}
+			if v, err = parseAMF0Val(depth+1, b, n); err != nil {
 				err = amfParseErr("strictarray.val", b, *n, err)
 				return
 			}
+			obj = append(obj, v)
 		}
 		val = obj
 

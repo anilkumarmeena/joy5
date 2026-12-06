@@ -44,6 +44,19 @@ type Conn struct {
 	readAckSize         uint32
 	readcsmap           map[uint32]*message
 	aggmsg              *message
+	readtime64          int64 // latest unwrapped media time read
+	hasreadtime64       bool
+
+	// MaxMessageSize caps the length a chunk header may declare for one
+	// message. 0 means DefaultMaxMessageSize.
+	MaxMessageSize int
+	// MaxPreAuthMessageSize caps every message a server-side connection
+	// reads before the peer's publish or play command (the commands before
+	// it are small). 0 means DefaultMaxPreAuthMessageSize.
+	MaxPreAuthMessageSize int
+	// MaxChunkStreams caps the chunk stream IDs one connection may use.
+	// 0 means DefaultMaxChunkStreams.
+	MaxChunkStreams int
 
 	lastcmd *command
 
@@ -54,6 +67,15 @@ type Conn struct {
 	SendSampleAccess bool
 	BypassMsgtypeid  []uint8
 }
+
+// Read limits; exceeding one fails the read, which ends the connection.
+// Memory for a message is committed as its data arrives, not when its
+// header declares a length.
+const (
+	DefaultMaxMessageSize        = 4 * 1024 * 1024
+	DefaultMaxPreAuthMessageSize = 64 * 1024
+	DefaultMaxChunkStreams       = 16
+)
 
 func NewConn(rw ReadWriteFlusher) *Conn {
 	c := &Conn{}
@@ -67,7 +89,35 @@ func NewConn(rw ReadWriteFlusher) *Conn {
 	c.readbuf = make([]byte, 256)
 	c.readbuf2 = make([]byte, 256)
 	c.readAckSize = 2500000
+	c.MaxMessageSize = DefaultMaxMessageSize
+	c.MaxPreAuthMessageSize = DefaultMaxPreAuthMessageSize
+	c.MaxChunkStreams = DefaultMaxChunkStreams
 	return c
+}
+
+// msgSizeLimit is the largest message the connection reads now.
+func (c *Conn) msgSizeLimit() int {
+	limit := c.MaxMessageSize
+	if limit <= 0 {
+		limit = DefaultMaxMessageSize
+	}
+	if c.isserver && c.Stage < StageGotPublishOrPlayCommand {
+		pre := c.MaxPreAuthMessageSize
+		if pre <= 0 {
+			pre = DefaultMaxPreAuthMessageSize
+		}
+		if pre < limit {
+			limit = pre
+		}
+	}
+	return limit
+}
+
+func (c *Conn) maxChunkStreams() int {
+	if c.MaxChunkStreams <= 0 {
+		return DefaultMaxChunkStreams
+	}
+	return c.MaxChunkStreams
 }
 
 func (c *Conn) writing() bool {
